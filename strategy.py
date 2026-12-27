@@ -51,6 +51,24 @@
 сохраняю исходный сглаженный прогноз. Поправку не применяю
 к новостям и к отдельному сигналу крупного объёма.
 
+При резком расширении спреда иногда исчезает лучший спрос, затем
+покупатели возвращаются. На учебных днях я сравнил немедленный выход,
+пропуск продажи и лимит на середине спреда. Если спред составляет
+не менее 30 б.п. от цены предложения, на первых 12 шагах такой серии
+ставлю лимит продажи по середине спреда с округлением вниз до тика
+и с учётом границ биржи. Если цена покупки не восстановилась к приходу
+IOC, заявка не исполнится. Сигнал ниже −14 б.п. и завершение
+периода покупок отключают это ограничение. В последние 25 шагов
+действует отдельный нижний предел по оценке выкупа. Если лучший
+спрос ниже этого предела, продажу пропускаю.
+
+Для выхода пересчитываю минимальное число команд при полном
+исполнении. Резерв времени равен этому числу плюс восемь шагов,
+но не менее 38 шагов. При задержке в одну секунду последний шаг
+уже не годится для отправки. Покупаю лишь пока до конца больше
+текущего резерва плюс пять шагов. При неполном исполнении или
+задержке выкуп может потребоваться даже с таким запасом.
+
 При выборе порогов входа и срока удержания я сравниваю итоговый капитал
 после издержек на отложенных учебных днях. Из сигнала вычитаю две
 комиссии и оценку затрат на пересечение спреда. После скачка сбрасываю
@@ -80,7 +98,7 @@ def init(meta):
         state["sector"][s] = spec["sector"]
         state["scale"][s] = list(_SCALE[spec["liquidity"]])
         state["memory"][s] = {
-            "history": [[spec["open_ticks"], _ZERO.copy()]],
+            "history": [[spec["open_ticks"], _ZERO.copy()]], "wide_steps": 0,
             "shock": 0, "pulse": -99, "anchor": 0, "direction": 0, "until": -1, "forecast": 0.0,
             "story": "", "mask": -1, "follow": -1, "news_end": -1, "news_bp": 0,
         }
@@ -239,6 +257,13 @@ def _observe(t, mem, row, book, scale):
     bids, asks = book["bids"], book["asks"]
     bid, bv = bids[0] if bids else (0, 0)
     ask, av = asks[0] if asks else (0, 0)
+    # Отсчёт начинается с первой широкой двусторонней котировки.
+    # За пределом окна счётчик насыщается, пока спред не сузится
+    # или не исчезнет одна из сторон.
+    if bid and ask and (ask - bid) * 10000 >= 30 * ask:
+        mem["wide_steps"] = min(13, mem["wide_steps"] + 1)
+    else:
+        mem["wide_steps"] = 0
     bd = sum(x[1] for x in bids)
     ad = sum(x[1] for x in asks)
     history = mem["history"]
@@ -418,6 +443,11 @@ def decide(obs, state):
     _reports(obs, state)
     if left < 2 or any(p["command"]["type"] == "PLACE" for p in obs["pending"]):
         return action
+    # Минимум команд при полном исполнении. Каждая бумага требует
+    # отдельного хода, даже когда в позиции остался всего один лот.
+    lots = state["lots"]
+    orders = sum((qty + lots - 1) // lots for qty in portfolio["free_positions"].values())
+    unwind = max(38, orders + 8)
     for s, mem in state["memory"].items():
         book = obs["books"][s]
         bid = book["bids"][0][0] if book["bids"] else 0
@@ -430,7 +460,7 @@ def decide(obs, state):
         signal = 0.0
         if t <= mem["news_end"]:
             signal = mem["news_bp"]
-        elif t > mem["mask"] and len(mem["history"]) >= 21 and t >= 20 and age >= 4 and left > 38:
+        elif t > mem["mask"] and len(mem["history"]) >= 21 and t >= 20 and age >= 4 and left > unwind:
             signal = _predict(mem["history"], age, scale)
             if signal > -9 and mem["forecast"] > 0:
                 signal = 0.76 * signal + 0.24 * mem["forecast"]
@@ -439,35 +469,40 @@ def decide(obs, state):
         threshold = (13, 16, 51)[level]
         if elapsed < 4 and t > mem["mask"] and not mem["direction"]:
             signal *= 0.7
-        impulse = mem["direction"] if t > mem["mask"] and left > 38 else 0
+        impulse = mem["direction"] if t > mem["mask"] and left > unwind else 0
         if impulse < 0:
             signal = -60.0
         elif impulse > 0:
             distance = (ask / mem["anchor"] - 1) * 10000 if ask else 75
             signal = max(9.0, 75 - max(0, distance))
         qty = portfolio["free_positions"][s]
-        if signal > threshold - 2 and qty and left > 38:
+        if signal > threshold - 2 and qty and left > unwind:
             mem["until"] = t + 6
-        if qty and left > 38 and t < mem["follow"] and t > mem["news_end"] and signal >= 0 and cash >= 850000:
+        if qty and left > unwind and t < mem["follow"] and t > mem["news_end"] and signal >= 0 and cash >= 850000:
             continue
-        if qty and bid and (left <= 38 or signal < -14 or t >= mem["until"]
+        if qty and bid and (left <= unwind or signal < -14 or t >= mem["until"]
                             or (signal < 5 and mem["until"] - t < (5 if qty >= 30 else 4))):
             weight = 2 + max(0, -signal) * 1.1
             weight += 6 if mem["until"] < 0 else max(0, t - mem["until"])
             # Когда покупки закончены, срочность выхода важнее высвобождения денег.
-            if left > 43 and cash < 1700000:
+            if left > unwind + 5 and cash < 1700000:
                 weight += min(10, (bid * tick / 100000) * 7)
+            protect = 0 < mem["wide_steps"] <= 12 and left > unwind + 5 and signal >= -14
             if weight > best:
                 limit = max(low, bid - max(2, bid * 20 // 10000))
+                # IOC может встретить более высокую цену к моменту доставки.
+                # Если спрос не восстановился, остаток сразу отменяется.
+                if protect:
+                    limit = min(high, max(low, bid + (ask - bid) // 2))
                 if left <= 25:
                     # Ориентир выкупа по последней двусторонней котировке.
                     mid = mem["history"][-1][0]
                     floor = int(mid * (10000 - state["discount"]) / 10000)
                     limit = max(limit, floor)
-                if limit <= bid <= high:
+                if low <= bid <= high and limit <= high and (protect or limit <= bid):
                     best = weight
                     action = _place(s, "SELL", min(qty, state["lots"]), limit)
-        if not (ask and bid and left > 43 and signal > threshold):
+        if not (ask and bid and left > unwind + 5 and signal > threshold):
             continue
         spread = (ask - bid) * 10000 / ask
         edge = signal - 2 * state["fee"] - spread - 1
