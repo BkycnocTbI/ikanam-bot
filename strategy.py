@@ -32,12 +32,13 @@
 не сместилась на 25 базисных пунктов, учитываю направление потока
 до десяти шагов. За ориентир беру середину стакана до всплеска.
 При росте цены предложения уменьшаю оценку выгоды от покупки.
-Если середина смещается на 25 б.п. в любую сторону, снимаю сигнал.
+Если оценка цены смещается на 25 б.п. в любую сторону, снимаю сигнал.
 Встречный всплеск может заменить его. Новости имеют приоритет.
 
 При слабом сигнале начинаю выход из позиции от 30 лотов на шаг раньше.
 Пока разрешены покупки, при остатке меньше 17 000 рублей повышаю
-приоритет продаж, которые быстрее высвобождают капитал. На десяти
+приоритет продаж более дорогих акций. Цену одного лота использую
+как приближение, без поправки на объём продажи. На десяти
 отложенных днях train при старте со 100 000 рублей я сравнил варианты
 с одной промежуточной моделью, обученной на предыдущих 38 днях.
 Эти изменения вместе с сигналом объёма добавили в локальной симуляции
@@ -64,6 +65,32 @@
 не затрагивает новостные сигналы, крупный импульс, проверку спреда,
 комиссий и запаса времени до закрытия.
 
+При спреде от 30 б.п. на первых 12 шагах подряд цена для прогноза
+остаётся прежней, если лежит между лучшим спросом и предложением.
+Иначе беру ближайшую границу этого интервала. Так исчезновение
+одной заявки реже вызывает ложный сигнал о скачке. На 13-м шаге
+и после сужения спреда снова беру середину стакана. Если нет одной
+из сторон, сохраняю предыдущую оценку и прерываю отсчёт серии.
+Эта оценка входит в историю цен и задаёт ориентир в последние
+25 шагов. Лимит защитной продажи считаю по фактическим котировкам.
+
+Когда свободно меньше 15 000 рублей и обычных команд нет,
+рассматриваю продажу под наиболее приоритетную недоступную покупку.
+Оставляю один дополнительный шаг на покупку при обычной задержке.
+Для продажи нужен сигнал не выше 12 б.п., обе стороны стакана,
+спред меньше 30 б.п. и отсутствие действующего новостного сигнала.
+В момент скачка эту продажу не рассматриваю.
+Для каждой бумаги беру до десяти лотов, ограничивая объём остатком
+позиции и видимым спросом по ценам в пределах лимита IOC.
+Из выручки по уровням спроса вычитаю комиссию с округлением вверх
+за каждый лот. Это оценка, к моменту исполнения спрос может измениться.
+Для покупки считаю только видимые предложения в пределах её лимита.
+Из выгоды дополнительных лотов вычитаю оценку упущенного роста,
+половины спреда и потерь при продаже ниже лучшего спроса.
+Выбираю наибольшую разницу,
+если она превышает 5 б.п. стоимости шести лотов покупки с комиссией.
+Саму покупку оцениваю заново на следующем доступном шаге.
+
 При резком расширении спреда иногда исчезает лучший спрос, затем
 покупатели возвращаются. На учебных днях я сравнил немедленный выход,
 пропуск продажи и лимит на середине спреда. Если спред составляет
@@ -71,9 +98,11 @@
 ставлю лимит продажи по середине спреда с округлением вниз до тика
 и с учётом границ биржи. Если цена покупки не восстановилась к приходу
 IOC, заявка не исполнится. Сигнал ниже −14 б.п. и завершение
-периода покупок отключают это ограничение. В последние 25 шагов
-действует отдельный нижний предел по оценке выкупа. Если лучший
-спрос ниже этого предела, продажу пропускаю.
+периода покупок отключают это ограничение.
+В последние 25 шагов оцениваю выкуп по последнему ориентиру цены
+со скидкой биржи. Оценку округляю вниз до копейки, а нижний предел
+цены заявки округляю вверх до целого тика. Если лучший спрос ниже
+этого предела, продажу пропускаю. Расчётную цену биржи заранее не знаю.
 
 Для выхода пересчитываю минимальное число команд при полном
 исполнении. Резерв времени равен этому числу плюс восемь шагов,
@@ -283,6 +312,9 @@ def _observe(t, mem, row, book, scale):
     old, total = history[-1]
     mid = (bid + ask) / 2 if bid and ask else old
     spr = min(ask - bid, 4 * W) if bid and ask else W
+    # Ограничиваем сдвиг оценки при исчезновении одной стороны спреда.
+    if 0 < mem["wide_steps"] <= 12:
+        mid = max(bid, min(old, ask))
     change = abs(mid - old) * 10000 / mid
     # Считаю импульс только до переоценки. Повторный поток того же
     # знака не переносит начало отсчёта и не сдвигает исходную цену.
@@ -461,6 +493,9 @@ def decide(obs, state):
     lots = state["lots"]
     orders = sum((qty + lots - 1) // lots for qty in portfolio["free_positions"].values())
     unwind = max(38, orders + 8)
+    rotate = cash < 1500000 and left > unwind + 6
+    target_weight = 0
+    target, alternatives = None, []
     for s, mem in state["memory"].items():
         book = obs["books"][s]
         bid = book["bids"][0][0] if book["bids"] else 0
@@ -495,6 +530,25 @@ def decide(obs, state):
             mem["until"] = t + 6
         if qty and left > unwind and t < mem["follow"] and t > mem["news_end"] and signal >= 0 and cash >= 850000:
             continue
+        if (rotate and qty and bid and ask and signal <= 12
+                and not mem["wide_steps"] and low <= bid <= high and t > mem["news_end"] and age > 0):
+            limit = max(low, bid - max(2, bid * 20 // 10000))
+            cost_bp = max(0, signal) + (ask - bid) * 5000 / ask
+            # По каждому уровню считаем объём, достижимый в пределах IOC.
+            # На каждый лот отдельно резервируем округлённую комиссию.
+            amount = proceeds = slippage = 0
+            for px, volume in book["bids"]:
+                if px < limit or amount == min(qty, lots):
+                    break
+                unit = px * tick
+                net_unit = unit - (unit * state["fee"] + 9999) // 10000
+                take = min(volume, min(qty, lots) - amount)
+                amount += take
+                proceeds += take * net_unit
+                slippage += take * (bid - px) * tick
+            if amount:
+                loss = bid * tick * amount * cost_bp + 10000 * slippage
+                alternatives.append((s, amount, limit, proceeds, loss))
         if qty and bid and (left <= unwind or signal < -14 or t >= mem["until"]
                             or (signal < 5 and mem["until"] - t < (5 if qty >= 30 else 4))):
             weight = 2 + max(0, -signal) * 1.1
@@ -510,9 +564,10 @@ def decide(obs, state):
                 if protect:
                     limit = min(high, max(low, bid + (ask - bid) // 2))
                 if left <= 25:
-                    # Ориентир выкупа по последней двусторонней котировке.
+                    # Сначала округляем выкуп вниз до копейки, затем лимит вверх до тика.
                     mid = mem["history"][-1][0]
-                    floor = int(mid * (10000 - state["discount"]) / 10000)
+                    estimate = int(2 * mid) * tick * (10000 - state["discount"]) // 20000
+                    floor = (estimate + tick - 1) // tick
                     limit = max(limit, floor)
                 if low <= bid <= high and limit <= high and (protect or limit <= bid):
                     best = weight
@@ -533,6 +588,17 @@ def decide(obs, state):
         cost += (cost * state["fee"] + 9999) // 10000
         room = state["cap"] - portfolio["positions"][s] - portfolio["pending_buys"][s]
         size = min(state["lots"], room, cash // cost)
+        if rotate and low <= ask <= limit and min(room, state["lots"]) > size and weight > target_weight:
+            visible = 0
+            for px, volume in book["asks"]:
+                if px > limit:
+                    break
+                visible += volume
+                if visible >= min(room, lots):
+                    break
+            if visible > size:
+                target = (s, cost, edge, min(room, lots, visible), size)
+                target_weight = weight
         if size > 0 and low <= ask <= limit:
             # Учитываю объём, который позволяют деньги и лимит позиции.
             weight *= size / state["lots"]
@@ -540,6 +606,19 @@ def decide(obs, state):
                 continue
             best = weight
             action = _place(s, "BUY", size, limit)
+    # Есть только один ход. Новая оценка применяется лишь при бездействии.
+    if target and action["type"] == "NOOP":
+        dest, price, reward, room, size = target
+        # Все оценки в копейках, умноженных на 10 000.
+        best_net = 5 * price * 6
+        for sym, amount, limit, proceeds, lost in alternatives:
+            if sym == dest:
+                continue
+            available = min(room, (cash + proceeds) // price)
+            net = (available - size) * price * reward - lost
+            if net > best_net:
+                action = _place(sym, "SELL", amount, limit)
+                best_net = net
     if action.get("side") == "BUY":
         state["memory"][action["symbol"]]["until"] = t + 6
     return action
